@@ -1,0 +1,31 @@
+@using Sandbox;
+@using TTT.UI;
+
+@inherits Sandbox.UI.WorldPanel
+
+@namespace TTT.UI
+
+<root>
+    <img src="ui/voicechat.png" class="voice-icon" />
+</root>
+
+@code {
+    public VoiceChatIndicator(Player player) : base(Sandbox.Game.ActiveScene.SceneWorld)
+    {
+        this.Enabled(player != Player.Local);
+    }
+}
+
+<style>
+    VoiceChatIndicator {
+        justify-content: center;
+        align-items: center;
+
+        .voice-icon {
+            background-size: contain;
+            width: 64px;
+            height: 64px;
+            font-size: 500px;
+        }
+    }
+</style>

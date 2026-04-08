@@ -6,8 +6,13 @@ public sealed partial class GameManager : GameObjectSystem<GameManager>, Compone
 	{
 	}
 
+	private bool IsTttModeActive => Scene.GetAllComponents<TTT.GameManager>().Any();
+
 	void ISceneStartup.OnHostInitialize()
 	{
+		if ( IsTttModeActive )
+			return;
+
 		if ( !Networking.IsActive )
 		{
 			Networking.CreateLobby( new Sandbox.Network.LobbyConfig() { Privacy = Sandbox.Network.LobbyPrivacy.Public, MaxPlayers = 32, Name = "Sandbox", DestroyWhenHostLeaves = true } );
@@ -16,6 +21,9 @@ public sealed partial class GameManager : GameObjectSystem<GameManager>, Compone
 
 	void Component.INetworkListener.OnActive( Connection channel )
 	{
+		if ( IsTttModeActive )
+			return;
+
 		channel.CanSpawnObjects = false;
 
 		var playerData = CreatePlayerInfo( channel );
@@ -31,6 +39,9 @@ public sealed partial class GameManager : GameObjectSystem<GameManager>, Compone
 	/// </summary>
 	void Component.INetworkListener.OnDisconnected( Connection channel )
 	{
+		if ( IsTttModeActive )
+			return;
+
 		var pd = PlayerData.For( channel );
 		if ( pd is not null )
 		{
@@ -90,6 +101,9 @@ public sealed partial class GameManager : GameObjectSystem<GameManager>, Compone
 
 	void ISaveEvents.AfterLoad( string filename )
 	{
+		if ( IsTttModeActive )
+			return;
+
 		if ( !Networking.IsHost ) return;
 
 		// Make sure we spawn any players that weren't included in the loaded save

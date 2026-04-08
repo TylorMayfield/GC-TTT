@@ -1,435 +1,398 @@
-using Sandbox.CameraNoise;
-using Sandbox.Movement;
-using Sandbox.UI.Inventory;
+using Sandbox;
 
-/// <summary>
-/// Holds player information like health
-/// </summary>
-public sealed partial class Player : Component, Component.IDamageable, PlayerController.IEvents, ISaveEvents, IKillSource
+namespace TTT;
+
+[Title( "Player" ), Icon( "emoji_people" )]
+public partial class Player : Component
 {
-	public static Player FindLocalPlayer() => Game.ActiveScene.GetAll<Player>().FirstOrDefault( x => x.IsLocalPlayer );
-	public static T FindLocalWeapon<T>() where T : BaseCarryable => FindLocalPlayer()?.GetComponentInChildren<T>( true );
-	public static T FindLocalToolMode<T>() where T : ToolMode => FindLocalPlayer()?.GetComponentInChildren<T>( true );
+	/// <summary>
+	/// The local player instance on this client.
+	/// </summary>
+	public static Player Local { get; private set; }
 
-	[RequireComponent] public PlayerController Controller { get; set; }
-	[Property] public GameObject Body { get; set; }
-	[Property, Range( 0, 100 ), Sync( SyncFlags.FromHost )] public float Health { get; set; } = 100;
-	[Property, Range( 0, 100 ), Sync( SyncFlags.FromHost )] public float MaxHealth { get; set; } = 100;
+	public Inventory Inventory { get; private set; }
+	public Perks Perks { get; private set; }
+	public ClothingContainer ClothingContainer { get; private set; } = new();
 
-	[Property, Range( 0, 100 ), Sync( SyncFlags.FromHost )] public float Armour { get; set; } = 0;
-	[Property, Range( 0, 100 ), Sync( SyncFlags.FromHost )] public float MaxArmour { get; set; } = 100;
+	[RequireComponent] public SkinnedModelRenderer Renderer { get; private set; }
+	[RequireComponent] public CharacterController CharController { get; private set; }
 
-	[Sync( SyncFlags.FromHost )] public PlayerData PlayerData { get; set; }
-
-	public Transform EyeTransform
-	{
-		get
-		{
-			if ( !Controller.IsValid() )
-			{
-				Log.Warning( $"Invalid Controller for {this.GameObject}" );
-				return default;
-			}
-			return Controller.EyeTransform;
-		}
-	}
-
-	public bool IsLocalPlayer => !IsProxy;
-	public Guid PlayerId => PlayerData.IsValid() ? PlayerData.PlayerId : Guid.Empty;
-	public long SteamId => PlayerData.IsValid() ? PlayerData.SteamId : 0;
-	public string DisplayName => PlayerData.IsValid() ? PlayerData.DisplayName : "Unknown";
-
-	// IKillSource
-	string IKillSource.DisplayName => DisplayName;
-	long IKillSource.SteamId => SteamId;
-	void IKillSource.OnKill( GameObject victim )
-	{
-		PlayerData.Kills++;
-		PlayerData.AddStat( victim?.GetComponent<Player>().IsValid() ?? false ? "kills" : "kills.npc" );
-	}
+	// Input (processed on the owning client)
+	public Vector3 InputDirection { get; set; }
+	public Vector3 WishVelocity { get; private set; }
+	[Sync] public Angles ViewAngles { get; set; }
+	public Angles OriginalViewAngles { get; private set; }
 
 	/// <summary>
-	/// True if the player wants the HUD not to draw right now
+	/// Eye position in local (body) space.
 	/// </summary>
-	public bool WantsHideHud
+	[Sync] public Vector3 EyeLocalPosition { get; set; }
+
+	/// <summary>
+	/// Eye rotation in local (body) space.
+	/// </summary>
+	[Sync] public Rotation EyeLocalRotation { get; set; }
+
+	/// <summary>
+	/// Eye position in world space.
+	/// </summary>
+	public Vector3 EyePosition => WorldPosition + WorldRotation * EyeLocalPosition;
+
+	/// <summary>
+	/// Eye rotation in world space.
+	/// </summary>
+	public Rotation EyeRotation
 	{
-		get
-		{
-			var freeCam = Scene.Get<FreeCamGameObjectSystem>();
-			if ( freeCam.IsActive )
-				return true;
-
-			var weapon = GetComponent<PlayerInventory>()?.ActiveWeapon;
-			if ( weapon.IsValid() && weapon.WantsHideHud )
-				return true;
-
-			return false;
-		}
+		get => WorldRotation * EyeLocalRotation;
+		set => EyeLocalRotation = WorldRotation.Inverse * value;
 	}
+
+	public Ray AimRay => new( EyePosition, EyeRotation.Forward );
+
+	/// <summary>
+	/// The player earns score by killing players on opposite teams, confirming bodies,
+	/// or surviving the round.
+	/// </summary>
+	[Sync] public int Score { get; set; }
+
+	/// <summary>
+	/// Score gained during a single round. Added to actual score at round end.
+	/// </summary>
+	public int RoundScore { get; set; }
+
+	[Sync] public ulong SteamId { get; private set; }
+	[Sync] public string SteamName { get; private set; }
+
+	/// <summary>
+	/// Gets the network connection that owns this player.
+	/// </summary>
+	public Connection Client => Network.Owner;
 
 	protected override void OnStart()
 	{
-		var targets = Scene.GetAllComponents<DeathCameraTarget>()
-			.Where( x => x.Connection == Network.Owner );
-
-		// We don't care about spectating corpses once we spawn
-		foreach ( var t in targets )
+		if ( !IsProxy )
 		{
-			t.GameObject.Destroy();
-		}
-	}
-
-	/// <summary>
-	/// Try to inherit transforms from the player onto its new ragdoll
-	/// </summary>
-	/// <param name="ragdoll"></param>
-	private void CopyBoneScalesToRagdoll( GameObject ragdoll )
-	{
-		// we are only interested in the bones of the player, not anything that may be attached to it.
-		var playerRenderer = Body.GetComponent<SkinnedModelRenderer>();
-		var bones = playerRenderer.Model.Bones;
-
-		var ragdollRenderer = ragdoll.GetComponent<SkinnedModelRenderer>();
-		ragdollRenderer.CreateBoneObjects = true;
-
-		var ragdollObjects = ragdoll.GetAllObjects( true ).ToLookup( x => x.Name );
-
-		foreach ( var bone in bones.AllBones )
-		{
-			var boneName = bone.Name;
-
-			if ( !ragdollObjects.Contains( boneName ) )
-				continue;
-
-			var boneObject = playerRenderer.GetBoneObject( boneName );
-			if ( !boneObject.IsValid() )
-			{
-				continue;
-			}
-
-			var boneOnRagdoll = ragdollObjects[boneName].FirstOrDefault();
-
-			if ( boneOnRagdoll.IsValid() && boneObject.WorldScale != Vector3.One )
-			{
-				boneOnRagdoll.Flags = boneOnRagdoll.Flags.WithFlag( GameObjectFlags.ProceduralBone, true );
-				boneOnRagdoll.WorldScale = boneObject.WorldScale;
-
-				var z = boneOnRagdoll.Parent;
-				z.Flags = z.Flags.WithFlag( GameObjectFlags.ProceduralBone, true );
-				z.WorldScale = boneObject.WorldScale;
-			}
-		}
-	}
-
-	/// <summary>
-	/// Creates a ragdoll but it isn't enabled
-	/// </summary>
-	[Rpc.Broadcast( NetFlags.HostOnly | NetFlags.Reliable )]
-	void CreateRagdoll()
-	{
-		if ( Application.IsDedicatedServer ) return;
-
-		var ragdoll = Controller.CreateRagdoll();
-		if ( !ragdoll.IsValid() ) return;
-
-		CopyBoneScalesToRagdoll( ragdoll );
-
-		var corpse = ragdoll.AddComponent<DeathCameraTarget>();
-		corpse.Connection = Network.Owner;
-		corpse.Created = DateTime.Now;
-	}
-
-	void CreateRagdollAndGhost()
-	{
-		var go = new GameObject( false, "Observer" );
-		go.Components.Create<PlayerObserver>();
-		go.NetworkSpawn( Network.Owner );
-	}
-
-	/// <summary>
-	/// Broadcasts death to other players
-	/// </summary>
-	[Rpc.Broadcast( NetFlags.HostOnly | NetFlags.Reliable )]
-	void NotifyDeath( IPlayerEvent.DiedParams args )
-	{
-		IPlayerEvent.PostToGameObject( GameObject, x => x.OnDied( args ) );
-
-		if ( args.Attacker == GameObject )
-		{
-			IPlayerEvent.PostToGameObject( GameObject, x => x.OnSuicide() );
-		}
-	}
-
-	[Rpc.Owner( NetFlags.HostOnly )]
-	private void Flatline()
-	{
-		Sound.Play( "audio/sounds/flatline.sound" );
-	}
-
-	private void Ghost()
-	{
-		CreateRagdollAndGhost();
-	}
-
-	/// <summary>
-	/// Called on the host when a player dies
-	/// </summary>
-	void Kill( in DamageInfo d )
-	{
-		//
-		// Play the flatline sound on the owner
-		//
-		if ( IsLocalPlayer )
-		{
-			Flatline();
+			Local = this;
 		}
 
-		//
-		// Let everyone know about the death
-		//
+		Tags.Add( "player" );
 
-		NotifyDeath( new IPlayerEvent.DiedParams() { Attacker = d.Attacker } );
+		Inventory = new( this );
+		Perks = new( this );
 
-		var inventory = GetComponent<PlayerInventory>();
-		if ( inventory.IsValid() )
-		{
-			inventory.SwitchWeapon( null );
-		}
+		Renderer.Model = Model.Load( "models/citizen/citizen.vmdl" );
 
-
-		if ( d.Tags.HasAny( DamageTags.Crush, DamageTags.Explosion, DamageTags.GibAlways ) )
-		{
-			Gib( d.Position, d.Origin );
-		}
-		else
-		{
-			CreateRagdoll();
-		}
-
-		//
-		// Ghost and say goodbye to the player
-		//
-		PlayerData?.MarkForRespawn();
-		Ghost();
-		GameObject.Destroy();
-	}
-
-	[Rpc.Host]
-	public void EquipBestWeapon()
-	{
-		var inventory = GetComponent<PlayerInventory>();
-
-		if ( inventory.IsValid() )
-			inventory.SwitchWeapon( inventory.GetBestWeapon() );
-	}
-
-	void PlayerController.IEvents.PreInput()
-	{
-		OnControl();
-	}
-
-	private RealTimeSince _timeSinceJumpPressed;
-
-	void OnControl()
-	{
-		if ( Input.UsingController )
-		{
-			Controller.UseInputControls = !(Input.Down( "SpawnMenu" ) || Input.Down( "InspectMenu" ));
-		}
-		else
-		{
-			Controller.UseInputControls = true;
-		}
-
-		if ( Input.Pressed( "die" ) )
-		{
-			KillSelf();
-			return;
-		}
-
-		if ( Input.Pressed( "jump" ) )
-		{
-			if ( _timeSinceJumpPressed < 0.3f )
-			{
-				if ( GetComponent<NoclipMoveMode>( true ) is { } noclip )
-				{
-					noclip.Enabled = !noclip.Enabled;
-				}
-			}
-
-			_timeSinceJumpPressed = 0;
-		}
-
-		if ( Input.Pressed( "undo" ) )
-		{
-			ConsoleSystem.Run( "undo" );
-		}
-
-		GetComponent<PlayerInventory>()?.OnControl();
-
-		Scene.Get<Inventory>()?.HandleInput();
-	}
-
-	[ConCmd( "sbdm.dev.sethp", ConVarFlags.Cheat )]
-	private static void Dev_SetHp( int hp )
-	{
-		FindLocalPlayer().Health = hp;
-	}
-
-	private SoundHandle _dmgSound;
-
-	[Rpc.Broadcast( NetFlags.HostOnly | NetFlags.Reliable )]
-	private void NotifyOnDamage( IPlayerEvent.DamageParams args )
-	{
-		IPlayerEvent.PostToGameObject( GameObject, x => x.OnDamage( args ) );
-
-		Effects.Current.SpawnBlood( args.Position, (args.Origin - args.Position).Normal, args.Damage );
-
-		if ( IsLocalPlayer )
-		{
-			_dmgSound?.Stop();
-
-			if ( args.Tags.Contains( DamageTags.Shock ) )
-			{
-				_dmgSound = Sound.Play( "damage_taken_shock" );
-			}
-			else
-			{
-				_dmgSound = Sound.Play( "damage_taken_shot" );
-			}
-		}
-	}
-
-	public void OnDamage( in DamageInfo dmg )
-	{
-		if ( Health < 1 ) return;
-		if ( !PlayerData.IsValid() ) return;
-		if ( PlayerData.IsGodMode ) return;
-
-		//
-		// Ignore impact damage from the world, for now
-		//
-		if ( dmg.Tags.Contains( "impact" ) )
-		{
-			// Was this fall damage? If so, we can bail out here
-			if ( Controller.Velocity.Dot( Vector3.Down ) > 10 )
-				return;
-
-			// We were hit by some flying object, or flew into a wall, 
-			// so lets take that damage.
-		}
-
-
-		var damage = dmg.Damage;
-		if ( dmg.Tags.Contains( DamageTags.Headshot ) )
-			damage *= 2;
-
-		if ( Armour > 0 )
-		{
-			float remainingDamage = damage - Armour;
-			Armour = Math.Max( 0, Armour - damage );
-			damage = Math.Max( 0, remainingDamage );
-		}
-
-		Health -= damage;
-
-		NotifyOnDamage( new IPlayerEvent.DamageParams()
-		{
-			Damage = damage,
-			Attacker = dmg.Attacker,
-			Weapon = dmg.Weapon,
-			Tags = dmg.Tags,
-			Position = dmg.Position,
-			Origin = dmg.Origin,
-		} );
-
-		// We didn't die
-		if ( Health >= 1 ) return;
-
-		GameManager.Current.OnDeath( this, dmg );
-
+		Role = new NoneRole();
 		Health = 0;
-		Kill( dmg );
+		Status = PlayerStatus.Spectator;
+
+		if ( !IsProxy )
+		{
+			// Set initial camera
+			CameraMode.Current = new FreeCamera();
+		}
 	}
 
-	[Rpc.Broadcast( NetFlags.HostOnly )]
-	private void Gib( Vector3 hitPos, Vector3 origin )
+	/// <summary>
+	/// Called on the server when a new connection becomes active (player joins).
+	/// </summary>
+	public void OnConnectionActive( Connection connection )
 	{
-		var gibList = new List<PlayerGib>( GetComponentsInChildren<PlayerGib>( true ) );
+		SteamId = connection.SteamId;
+		SteamName = connection.DisplayName;
+		BaseKarma = Karma.SavedPlayerValues.TryGetValue( connection.SteamId, out var value ) ? value : Karma.StartValue;
+		ActiveKarma = BaseKarma;
+	}
 
-		DeathCameraTarget target = null;
-		foreach ( var g in gibList )
+	public void Respawn()
+	{
+		if ( !Networking.IsHost )
+			return;
+
+		DeleteFlashlight();
+		DeleteItems();
+		ResetConfirmationData();
+		ResetDamageData();
+		Role = new NoneRole();
+
+		CharController.Velocity = Vector3.Zero;
+		Credits = 0;
+
+		if ( !IsForcedSpectator )
 		{
-			// Death camera target is the first gib
-			if ( !target.IsValid() )
-			{
-				target = g.AddComponent<DeathCameraTarget>();
-				target.Connection = Network.Owner;
-				target.Created = DateTime.Now;
-			}
+			Health = MaxHealth;
+			Status = PlayerStatus.Alive;
+			UpdateStatus();
 
-			g.Gib( origin, hitPos, noShrink: true );
+			CharController.Enabled = true;
+			Renderer.Enabled = true;
+
+			CreateFlashlight();
+			DressPlayer();
+
+			Event.Run( TTTEvent.Player.Spawned, this );
+			GameManager.Instance.State.OnPlayerSpawned( this );
+		}
+		else
+		{
+			Status = PlayerStatus.Spectator;
+			UpdateStatus();
+			MakeSpectator();
 		}
 
-		Effects.Current.SpawnBlood( WorldPosition, Vector3.Up, 500.0f );
+		BroadcastRespawn();
 	}
 
-	void PlayerController.IEvents.OnLanded( float distance, Vector3 impactVelocity )
+	[Rpc.Broadcast]
+	private void BroadcastRespawn()
 	{
-		IPlayerEvent.PostToGameObject( GameObject, x => x.OnLand( distance, impactVelocity ) );
+		DeleteFlashlight();
+		ResetConfirmationData();
+		ResetDamageData();
 
-		var player = Components.Get<Player>();
-		if ( !player.IsValid() ) return;
+		if ( IsProxy )
+		{
+			Role = new NoneRole();
+		}
+		else
+		{
+			CurrentChannel = IsSpectator ? Channel.Spectator : Channel.All;
+			MuteFilter = MuteFilter.None;
+			ClearButtons();
+		}
 
-		if ( Controller.ThirdPerson || !player.IsLocalPlayer ) return;
+		if ( IsSpectator )
+			return;
 
-		new Punch( new Vector3( 0.3f * distance, Random.Shared.Float( -1, 1 ), Random.Shared.Float( -1, 1 ) ), 1.0f, 1.5f, 0.7f );
+		if ( !IsProxy )
+			CameraMode.Current = new FirstPersonCamera();
+
+		CreateFlashlight();
+
+		Event.Run( TTTEvent.Player.Spawned, this );
 	}
 
-	void PlayerController.IEvents.OnJumped()
+	protected override void OnUpdate()
 	{
-		IPlayerEvent.PostToGameObject( GameObject, x => x.OnJump() );
+		if ( !IsProxy )
+		{
+			// BuildInput equivalent
+			CheckAFK();
 
-		var player = Components.Get<Player>();
+			OriginalViewAngles = ViewAngles;
+			InputDirection = Input.AnalogMove;
 
-		if ( Controller.ThirdPerson || !player.IsLocalPlayer ) return;
+			if ( !_isHandlingAfkPunishment )
+			{
+				var look = Input.AnalogLook;
 
-		new Punch( new Vector3( -20, 0, 0 ), 0.5f, 2.0f, 1.0f );
+				if ( ViewAngles.pitch > 90f || ViewAngles.pitch < -90f )
+					look = look.WithYaw( look.yaw * -1f );
+
+				var viewAngles = ViewAngles;
+				viewAngles += look;
+				viewAngles.pitch = viewAngles.pitch.Clamp( -89f, 89f );
+				viewAngles.roll = 0f;
+				ViewAngles = viewAngles.Normal;
+
+				ActiveCarriable?.BuildInput();
+			}
+
+			if ( Input.Pressed( InputAction.Menu ) )
+			{
+				if ( ActiveCarriable.IsValid() && _lastKnownCarriable.IsValid() )
+					(ActiveCarriable, _lastKnownCarriable) = (_lastKnownCarriable, ActiveCarriable);
+			}
+		}
+
+		// FrameSimulate
+		if ( !IsProxy )
+		{
+			ActiveCarriable?.FrameSimulate();
+			DisplayEntityHints();
+			ActivateRoleButton();
+		}
+
+		SimulateAnimation();
+		FrameUpdateFlashlight();
+		TickAfkTracking();
 	}
 
-	public T GetWeapon<T>() where T : BaseCarryable
+	protected override void OnFixedUpdate()
 	{
-		return GetComponent<PlayerInventory>().GetWeapon<T>();
+		// Simulate
+		if ( !IsProxy )
+		{
+			if ( ActiveCarriable.IsValid() )
+				Inventory.SetActive( ActiveCarriable );
+
+			SimulateActiveCarriable();
+			PlayerUse();
+		}
+
+		if ( IsAlive )
+		{
+			if ( !IsProxy )
+			{
+				SimulateMovement();
+				SimulateFlashlight();
+				SimulatePerks();
+			}
+		}
+
+		if ( Networking.IsHost )
+		{
+			if ( !IsAlive )
+			{
+				if ( Prop.IsValid() )
+					SimulatePossession();
+
+				return;
+			}
+
+			CheckLastSeenPlayer();
+			CheckPlayerDropCarriable();
+		}
 	}
 
-	public void SwitchWeapon<T>() where T : BaseCarryable
-	{
-		var weapon = GetWeapon<T>();
-		if ( weapon == null ) return;
+	private TimeSince _timeSinceLastFootstep;
 
-		GetComponent<PlayerInventory>().SwitchWeapon( weapon );
+	private void OnFootstep( SceneModel.FootstepEvent e )
+	{
+		if ( !IsAlive )
+			return;
+
+		if ( _timeSinceLastFootstep < 0.2f )
+			return;
+
+		var volume = FootstepVolume();
+		_timeSinceLastFootstep = 0;
+
+		var trace = Scene.Trace.Ray( e.Transform.Position, e.Transform.Position + Vector3.Down * 20 )
+			.Radius( 1 )
+			.IgnoreGameObject( GameObject )
+			.Run();
+
+		if ( !trace.Hit )
+			return;
+
+		trace.Surface?.DoFootstep( this, trace, 0, volume );
 	}
 
-	public override void OnParentDestroy()
+	public float FootstepVolume()
 	{
-		// When parent is destroyed, unparent the player to avoid destroying it
-		GameObject.SetParent( null, true );
+		return CharController.Velocity.WithZ( 0 ).Length.LerpInverse( 0.0f, 200.0f ) * 5.0f;
 	}
 
-	void ISaveEvents.AfterLoad( string filename )
+	private void SimulateAnimation()
 	{
-		if ( !Body.IsValid() ) return;
+		var turnSpeed = 0.02f;
+		var rotation = ViewAngles.ToRotation();
 
-		var dresser = Body.GetComponentInChildren<Dresser>( true );
-		if ( !dresser.IsValid() ) return;
+		var idealRotation = Rotation.LookAt( rotation.Forward.WithZ( 0 ), Vector3.Up );
+		WorldRotation = Rotation.Slerp( WorldRotation, idealRotation, CharController.Velocity.Length * Time.Delta * turnSpeed );
+		WorldRotation = WorldRotation.Clamp( idealRotation, 45.0f, out var shuffle );
 
-		// Apply clothing after load
-		_ = ReapplyClothingAfterLoad( dresser );
+		Renderer.Set( "wish_velocity", WishVelocity );
+		Renderer.Set( "velocity", CharController.Velocity );
+		Renderer.Set( "aim_yaw_offset", 0f );
+		Renderer.Set( "b_grounded", CharController.IsOnGround );
+		Renderer.Set( "duck_speed", IsDucking ? 1f : 0f );
+
+		// Aim look-at
+		var lookAt = EyePosition + EyeRotation.Forward * 100f;
+		Renderer.Set( "aim_eyes", lookAt );
+		Renderer.Set( "aim_head", lookAt );
+		Renderer.Set( "aim_body", lookAt );
+		Renderer.Set( "aim_weight", 1.0f );
+		Renderer.Set( "aim_body_weight", 1.0f );
+
+		Renderer.Set( "shuffle", shuffle );
+		Renderer.Set( "b_sit", false );
+		Renderer.Set( "b_noclip", false );
+
+		if ( ActiveCarriable != _lastActiveCarriable )
+			Renderer.Set( "b_deploy", true );
+
+		if ( ActiveCarriable is not null )
+			ActiveCarriable.SimulateAnimator( Renderer );
+		else
+		{
+			Renderer.Set( "holdtype", (int)Sandbox.Citizen.CitizenAnimationHelper.HoldTypes.None );
+			Renderer.Set( "aim_body_weight", 0.5f );
+		}
 	}
 
-	private async Task ReapplyClothingAfterLoad( Dresser dresser )
+	public void DeleteItems()
 	{
-		await dresser.Apply();
-		GameObject.Network.Refresh();
+		ClearAmmo();
+		Inventory.DeleteContents();
+		Perks.DeleteContents();
+		ClothingContainer.ClearEntities();
+	}
+
+	#region ActiveCarriable
+	[Sync] public Carriable ActiveCarriable { get; set; }
+
+	public Carriable _lastActiveCarriable;
+	public Carriable _lastKnownCarriable;
+
+	public void SimulateActiveCarriable()
+	{
+		if ( _lastActiveCarriable != ActiveCarriable )
+		{
+			OnActiveCarriableChanged( _lastActiveCarriable, ActiveCarriable );
+			_lastKnownCarriable = _lastActiveCarriable;
+			_lastActiveCarriable = ActiveCarriable;
+		}
+
+		if ( !ActiveCarriable.IsValid() )
+			return;
+
+		if ( ActiveCarriable.TimeSinceDeployed > ActiveCarriable.Info.DeployTime )
+			ActiveCarriable.Simulate();
+	}
+
+	public void OnActiveCarriableChanged( Carriable previous, Carriable next )
+	{
+		previous?.ActiveEnd( this, previous.Owner != this );
+		next?.ActiveStart( this );
+	}
+
+	/// <summary>
+	/// Get the velocity to drop items with.
+	/// </summary>
+	public Vector3 GetDropVelocity( bool throwUpwards = true )
+	{
+		return CharController.Velocity + (EyeRotation.Forward + (throwUpwards ? EyeRotation.Up : Vector3.Zero)) * 200;
+	}
+
+	private void CheckPlayerDropCarriable()
+	{
+		if ( Input.Pressed( InputAction.Drop ) && !Input.Down( InputAction.Run ) )
+		{
+			var droppedCarriable = Inventory.DropActive();
+			if ( droppedCarriable is not null && droppedCarriable.Components.TryGet<Rigidbody>( out var rb ) )
+				rb.Velocity = GetDropVelocity();
+		}
+	}
+	#endregion
+
+	private void SimulatePerks()
+	{
+		foreach ( var perk in Perks )
+			perk.Simulate();
+	}
+
+	protected override void OnDestroy()
+	{
+		if ( Networking.IsHost )
+		{
+			Corpse?.GameObject.Destroy();
+			Corpse = null;
+		}
+
+		DeleteFlashlight();
 	}
 }
+
